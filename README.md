@@ -55,7 +55,7 @@ Chętnie przyjmę opisy różnic (Issues / Pull Requests).
 ## Dokumentacja
 
 - [docs/protokol.md](docs/protokol.md) – warstwa fizyczna, ramki, CRC, cykl odpytywania, jak nadaje ESP, moduł internetowy
-- - [Przeglądarka rejestrów (online)](https://botr76.github.io/esphome-tech-st392/docs/rejestry.html) – ~100 rejestrów: znaczenie, kodowanie, status, mapa rozkazów, ekrany menu
+- [Przeglądarka rejestrów (online)](https://botr76.github.io/esphome-tech-st392/docs/rejestry.html) – ~100 rejestrów: znaczenie, kodowanie, status, mapa rozkazów, ekrany menu
 - [docs/sprzet.md](docs/sprzet.md) – schemat interfejsu odbiorczego i nadajnika
 - [docs/podsluch.md](docs/podsluch.md) – jak ustalić rejestry innego sterownika
 - [hardware/obudowa](hardware/obudowa) – obudowa do druku 3D (STL + skrypt)
@@ -77,6 +77,6 @@ Chętnie przyjmę opisy różnic (Issues / Pull Requests).
 ESPHome package for the **TECH ST-392 zPID** fireplace controller (Polish manufacturer TECH Sterowniki).
 An ESP32 sniffs the proprietary **TECH RS** bus (inverted UART 9600 8N1, frames `02 26 <addr> [reg val]… 02 18 CRC16/MCRF4XX`)
 and injects panel commands, so every menu parameter can be **read and written** from Home Assistant –
-locally, without the eModul cloud. Includes a full register/command map ([docs/rejestry.html](docs/rejestry.html), Polish),
+locally, without the eModul cloud. Includes a full register/command map (https://botr76.github.io/esphome-tech-st392/docs/rejestry.html), Polish),
 the timing trick that makes writes reliable (transmit *during* the controller's long `01FE` frame), hardware schematic,
 3D-printable enclosure and two custom Lovelace cards. Unofficial project – use at your own risk.
