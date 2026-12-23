@@ -55,7 +55,7 @@ Chętnie przyjmę opisy różnic (Issues / Pull Requests).
 ## Dokumentacja
 
 - [docs/protokol.md](docs/protokol.md) – warstwa fizyczna, ramki, CRC, cykl odpytywania, jak nadaje ESP, moduł internetowy
-- [docs/rejestry.html](docs/rejestry.html) – przeglądarka ~100 rejestrów (otwórz w przeglądarce): znaczenie, kodowanie, status, mapa rozkazów, ekrany menu
+- - [Przeglądarka rejestrów (online)](https://botr76.github.io/esphome-tech-st392/docs/rejestry.html) – ~100 rejestrów: znaczenie, kodowanie, status, mapa rozkazów, ekrany menu
 - [docs/sprzet.md](docs/sprzet.md) – schemat interfejsu odbiorczego i nadajnika
 - [docs/podsluch.md](docs/podsluch.md) – jak ustalić rejestry innego sterownika
 - [hardware/obudowa](hardware/obudowa) – obudowa do druku 3D (STL + skrypt)
