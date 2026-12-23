@@ -1,0 +1,32 @@
+# Przykładowa konfiguracja urządzenia – skopiuj razem z tech-st392.yaml do katalogu ESPHome
+esphome:
+  name: kominek-tech
+  friendly_name: kominek-tech
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf          # testowane na ESP-IDF (ESPHome 2026.12)
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Kominek-Tech Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+packages:
+  tech: !include tech-st392.yaml

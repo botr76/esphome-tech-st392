@@ -1,0 +1,1333 @@
+# =====================================================================
+#  esphome-tech-st392 – pakiet ESPHome dla sterowników kominkowych TECH ST-392 zPID
+#  (magistrala TECH RS: odczyt + zapis parametrów jak z panelu)   wersja 4.12
+#  Dołącz w swojej konfiguracji:   packages:  tech: !include tech-st392.yaml
+#  Schemat podłączenia: docs/sprzet.md · protokół i rejestry: docs/
+#  UWAGA: projekt nieoficjalny. Zapis do sterownika na własną odpowiedzialność.
+# =====================================================================
+
+uart:
+  # nadajnik: dane na GPIO17 (UART2 TX, bez odwracania – odwraca tranzystor)
+  - id: uart_tx
+    tx_pin: GPIO17
+    baud_rate: 9600
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+  # linia sterownika (sterownik -> panel), czerwona żyła RJ12 przez 10 kΩ
+  - id: uart_tech
+    rx_pin:
+      number: GPIO16
+      inverted: true
+    baud_rate: 9600
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+    rx_buffer_size: 4096
+    rx_full_threshold: 1   # każdy bajt od razu do bufora (potrzebne do trafienia w okno zapisu)
+    rx_timeout: 1
+  # linia panelu (GPIO18) jest odbierana programowo - patrz "Podsłuch panelu" niżej
+
+globals:
+  - id: tx_wartosc
+    type: int
+    initial_value: '0'
+  - id: tx_reg
+    type: int
+    initial_value: '0'
+  - id: tx_ver
+    type: int
+    initial_value: '-1'
+  - id: tx_pos
+    type: int
+    initial_value: '0'
+  - id: tx_slot
+    type: int
+    initial_value: '0'
+  - id: tx_proby
+    type: int
+    initial_value: '0'
+  - id: tx_pending
+    type: bool
+    initial_value: 'false'
+  - id: tx_echo
+    type: bool
+    initial_value: 'false'
+  - id: tx_wynik
+    type: std::string
+    initial_value: '""'
+  - id: tx_podglad_n
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: tech_last_frame_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: tech_frames_ok
+    type: uint32_t
+    initial_value: '0'
+  - id: tech_crc_errors
+    type: uint32_t
+    initial_value: '0'
+  # ostatnie wartości wszystkich rejestrów (-1 = jeszcze nie widziany) - do zrzutu
+  - id: tech_regs
+    type: std::vector<int32_t>
+    initial_value: 'std::vector<int32_t>(0x2000, -1)'
+  # tablice 4-elementowe 0372-0375 i 16FA-16FD: [tablica*4 + indeks]
+  - id: tech_tab
+    type: std::vector<int32_t>
+    initial_value: 'std::vector<int32_t>(32, -1)'
+  # podsłuch panelu
+  - id: panel_frames_ok
+    type: uint32_t
+    initial_value: '0'
+  - id: panel_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: panel_bytes
+    type: uint32_t
+    initial_value: '0'
+
+  # kolejka części zrzutu do wysłania do HA (po jednej co 0,5 s)
+  - id: tech_zrzut_q
+    type: std::vector<std::string>
+  # nadawanie z parsera (v4.5)
+  - id: tx_armed
+    type: bool
+    initial_value: 'false'
+  - id: tx_fired
+    type: bool
+    initial_value: 'false'
+  - id: tx_want
+    type: int
+    initial_value: '0x01FE'
+  - id: tx_frame
+    type: std::vector<uint8_t>
+
+interval:
+  # Odbiór i dekodowanie ramek
+  - interval: 2ms
+    then:
+      - lambda: |-
+          // gdy czekamy na okno zapisu – pętla ESP chodzi bez usypiania (~1 ms)
+          static esphome::HighFrequencyLoopRequester hf;
+          if (id(tx_armed)) hf.start(); else hf.stop();
+          static std::vector<uint8_t> buf;
+          static bool in_frame = false;
+          static uint8_t prev = 0;
+          // ostatnie wartości rejestrów (-1 = jeszcze nie widziany) - zmienna globalna
+          auto &regs = id(tech_regs);
+
+          auto crc16 = [](const std::vector<uint8_t> &d, size_t len) -> uint16_t {
+            uint16_t crc = 0xFFFF;
+            for (size_t i = 0; i < len; i++) {
+              crc ^= d[i];
+              for (int k = 0; k < 8; k++)
+                crc = (crc & 1) ? (crc >> 1) ^ 0x8408 : (crc >> 1);
+            }
+            return crc;
+          };
+          // temperatura ze znakiem, x10
+          auto pub_temp = [](auto *s, uint16_t raw) {
+            float v = (int16_t) raw / 10.0f;
+            if (!s->has_state() || s->state != v) s->publish_state(v);
+          };
+          // wartość całkowita
+          auto pub_int = [](auto *s, uint16_t raw) {
+            float v = (float) raw;
+            if (!s->has_state() || s->state != v) s->publish_state(v);
+          };
+
+          auto hexs = [](const uint8_t *d, size_t n, size_t mx) -> std::string {
+            std::string o; char b3[4];
+            for (size_t i = 0; i < n && i < mx; i++) { snprintf(b3, sizeof(b3), "%02X ", d[i]); o += b3; }
+            if (n > mx) o += "…";
+            return o;
+          };
+          static std::vector<uint8_t> stray;   // bajty poza ramkami (diagnostyka)
+          static uint32_t fff4_us = 0, fff4_n = 0, modul_okno = 0;   // zapytanie sterownika do modułu (adres FFF4)
+          uint8_t b;
+          while (id(uart_tech).available() && id(uart_tech).read_byte(&b)) {
+            if (!in_frame) {
+              if (stray.size() < 256) stray.push_back(b);
+              if (prev == 0x02 && b == 0x26) {
+                if (fff4_us) {
+                  ESP_LOGI("modul", "ZAPYTANIE DO MODUŁU FFF4 (#%u) – sterownik czekał %.1f ms na odpowiedź",
+                           (unsigned) fff4_n, (micros() - fff4_us) / 1000.0f);
+                  fff4_us = 0;
+                }
+                if (stray.size() > 2)
+                  ESP_LOGW("nieznane", "STEROWNIK bajty poza ramką (%u): %s", (unsigned) stray.size() - 2,
+                           hexs(stray.data(), stray.size() - 2, 96).c_str());
+                stray.clear();
+                buf.clear();
+                buf.push_back(0x02);
+                buf.push_back(0x26);
+                in_frame = true;
+              }
+              prev = b;
+              continue;
+            }
+
+            buf.push_back(b);
+            size_t n = buf.size();
+
+            // ---- NADAWANIE: w trakcie długiej ramki sterownika 01FE (184 B, ~270 ms).
+            // Panel i sterownik mają osobne żyły; gdy sterownik odpowiada, panel milczy,
+            // więc linia panelu jest wtedy wolna. Po końcu ramki panel odzywa się po 1–4 ms
+            // i nie ma tam miejsca. Nadajemy, gdy dotarło 100–150 bajtów (zostaje >=50 ms,
+            // nasza ramka trwa ~25 ms) i bajt jest świeży (nic więcej nie czeka w buforze).
+            if (id(tx_armed) && n >= 100 && n <= 150 && ((buf[4] << 8) | buf[5]) == 0x01FE &&
+                !id(uart_tech).available()) {
+              auto &f = id(tx_frame);
+              id(tx_echo) = false;
+              id(tx_zezwolenie).turn_on();
+              delayMicroseconds(300);
+              id(uart_tx).write_array(f.data(), f.size());
+              id(uart_tx).flush();
+              delayMicroseconds(150);
+              id(tx_zezwolenie).turn_off();
+              id(tx_armed) = false;
+              id(tx_fired) = true;
+              std::string hex; char b3[4];
+              for (uint8_t x : f) { snprintf(b3, sizeof(b3), "%02X ", x); hex += b3; }
+              ESP_LOGI("tech_tx", "próba %d: wysłano w trakcie ramki 01FE (bajt %u/184): %s", id(tx_proby), (unsigned) n, hex.c_str());
+            }
+
+            if (n > 300) {  // za długa ramka - zgubiona synchronizacja
+              ESP_LOGW("nieznane", "STEROWNIK ramka bez końca (300 B): %s", hexs(buf.data(), buf.size(), 96).c_str());
+              in_frame = false; prev = 0; buf.clear();
+              id(tech_crc_errors)++;
+              continue;
+            }
+
+            // koniec ramki: 02 18 na pozycji rejestru + 2 bajty CRC
+            if (n >= 8 && ((n - 8) % 4) == 0 && buf[n-4] == 0x02 && buf[n-3] == 0x18) {   // także pusta ramka 8 B (np. FFF4)
+              uint16_t rx_crc = (buf[n-2] << 8) | buf[n-1];
+              if (crc16(buf, n - 4) != rx_crc) {
+                continue;  // to było 02 18 wewnątrz danych - zbieramy dalej
+              }
+              in_frame = false; prev = 0;
+              id(tech_frames_ok)++;
+              id(tech_last_frame_ms) = millis();
+              if (buf[2] == 0xFF && buf[3] == 0xF4 && n == 8) {
+                fff4_us = micros(); fff4_n++;
+                // ---- EMULACJA MODUŁU (eksperyment): odpowiadamy pustą ramką od modułu FFF4 ----
+                if (id(emul_modul).state && millis() > 60000) {
+                  static const uint8_t odp[8] = {0x02, 0x26, 0xFF, 0xF4, 0x02, 0x18, 0xA1, 0xDE};
+                  delayMicroseconds(5000);
+                  id(tx_zezwolenie).turn_on();
+                  delayMicroseconds(300);
+                  id(uart_tx).write_array(odp, 8);
+                  id(uart_tx).flush();
+                  delayMicroseconds(150);
+                  id(tx_zezwolenie).turn_off();
+                  modul_okno = millis() + 4000;
+                  ESP_LOGI("modul", "ODPOWIEDŹ jako moduł (#%u): 02 26 FF F4 02 18 A1 DE", (unsigned) fff4_n);
+                }
+              }
+              else if ((buf[2] != 0xFF || buf[3] != 0x00) && !(buf[2] == 0xFF && buf[3] == 0xF4))
+                ESP_LOGW("nieznane", "STEROWNIK ramka od adresu %02X%02X (%u B): %s", buf[2], buf[3], (unsigned) n,
+                         hexs(buf.data(), n, 200).c_str());
+
+              if (modul_okno && millis() < modul_okno && !(buf[2] == 0xFF && buf[3] == 0xF4 && n == 8))
+                ESP_LOGI("modul", "  po odpowiedzi: ramka %02X%02X %u B: %s", buf[2], buf[3], (unsigned) n, hexs(buf.data(), n, 140).c_str());
+              // ramki do modułu (FFF4) i inne adresy: tylko log, NIE do encji (inne kody, np. 157C=0)
+              if (buf[2] != 0xFF || buf[3] != 0x00) {
+                if (n > 8) ESP_LOGI("modul", "ramka do modułu %02X%02X (%u B): %s", buf[2], buf[3], (unsigned) n, hexs(buf.data(), n, 200).c_str());
+                continue;
+              }
+              std::string changes;
+              for (size_t i = 4; i + 4 <= n - 4; i += 4) {
+                uint16_t reg = (buf[i] << 8) | buf[i+1];
+                uint16_t val = (buf[i+2] << 8) | buf[i+3];
+
+                // --- znane rejestry ---
+                switch (reg) {
+                  case 0x157D: pub_temp(id(t_co), val); break;          // temperatura C.O.
+                  case 0x16EC: pub_temp(id(t_bufor), val); break;       // temperatura bufora
+                  case 0x16AD: pub_temp(id(t_cwu), val); break;         // temperatura C.W.U.
+                  case 0x15B7: pub_temp(id(t_spaliny), val); break;     // temperatura spalin
+                  case 0x157E: pub_int(id(t_co_zadana), val); break;    // zadana C.O.
+                  case 0x1616: pub_int(id(t_cwu_zadana), val); break;   // zadana C.W.U. (?)
+                  case 0x1720: pub_int(id(przep_poz), val > 200 ? 0 : val); break;   // chwilowe 254 przy domykaniu = 0      // przepustnica - pozycja %
+                  case 0x1712: pub_int(id(przep_zad), val); break;      // przepustnica - zadana % (auto/rozpalanie)
+                  case 0x1784: pub_int(id(przep_zad_r), val); break;    // przepustnica - zadana % (tryb ręczny)
+                  case 0x1718: {                                         // kod alarmu
+                    pub_int(id(alarm_kod), val);
+                    std::string a;
+                    if (val == 0) a = "Brak";
+                    else if (val == 17) a = "Nieudane rozpalanie";
+                    else a = "Alarm (kod " + std::to_string(val) + ")";
+                    if (!id(alarm_txt).has_state() || id(alarm_txt).state != a) id(alarm_txt).publish_state(a);
+                    break;
+                  }
+                  case 0x157C: {                                         // tryb pracy
+                    std::string t;
+                    if (val == 33) t = "Wygaszony";
+                    else if (val == 31) t = "Rozpalanie";
+                    else if (val == 17) t = "Alarm";
+                    else if (val == 2) t = "Praca";
+                    else if (val == 107) t = "Przedmuchiwanie";
+                    else t = "Kod " + std::to_string(val);
+                    if (!id(tryb_txt).has_state() || id(tryb_txt).state != t) id(tryb_txt).publish_state(t);
+                    break;
+                  }
+                  case 0x171A: {                                         // ruch silnika przepustnicy
+                    const char *r = val == 1 ? "Otwiera" : val == 2 ? "Zamyka" : "Stoi";
+                    if (!id(przep_ruch).has_state() || id(przep_ruch).state != r)
+                      id(przep_ruch).publish_state(r);
+                    break;
+                  }
+                  // stany wyjść - osobne rejestry (1783 to tylko maska trybu ręcznego)
+                  case 0x1589: { bool b = val != 0; if (!id(pompa_co).has_state() || id(pompa_co).state != b) id(pompa_co).publish_state(b); break; }
+                  case 0x16AE: { bool b = val != 0; if (!id(pompa_dod).has_state() || id(pompa_dod).state != b) id(pompa_dod).publish_state(b); break; }
+                  case 0x1715: { bool b = val != 0; if (!id(styk_bn).has_state() || id(styk_bn).state != b) id(styk_bn).publish_state(b); break; }
+                  default: break;
+                }
+
+                // --- diagnostyka: logowanie zmian nieznanych rejestrów ---
+                bool skip =
+                    (reg >= 0x0372 && reg <= 0x0375) ||   // rejestry indeksowane (0/256/512/768)
+                    (reg >= 0x16FA && reg <= 0x16FD) ||
+                    reg == 0x157D || reg == 0x16EC || reg == 0x16AD || reg == 0x15B7 ||
+                    reg == 0x1720 || reg == 0x1784 || reg == 0x171A || reg == 0x1792 ||
+                    reg == 0x1712 || reg == 0x1718;
+                // 1589/16AE/1715/1783 celowo zostają w dzienniku - weryfikacja pomp w trybie auto
+                // 157C (tryb) zostaje w dzienniku - chcemy poznać kolejne kody trybów
+
+                // tablice indeksowane: starszy bajt = indeks 0-3, młodszy = wartość
+                {
+                  int t = -1;
+                  if (reg >= 0x0372 && reg <= 0x0375) t = reg - 0x0372;
+                  else if (reg >= 0x16FA && reg <= 0x16FD) t = 4 + (reg - 0x16FA);
+                  if (t >= 0 && (val >> 8) < 4) id(tech_tab)[t * 4 + (val >> 8)] = val & 0xFF;
+                }
+
+                if (reg < regs.size()) {
+                  int32_t old = regs[reg];
+                  if (old < 0) {
+                    ESP_LOGD("tech", "rejestr %04X = %u", reg, val);
+                  } else if ((uint16_t) old != val && !skip) {
+                    char tmp[32];
+                    snprintf(tmp, sizeof(tmp), "%04X:%d>%u ", reg, (int) old, val);
+                    changes += tmp;
+                    ESP_LOGI("tech", "ZMIANA %04X: %d -> %u", reg, (int) old, val);
+                  }
+                  regs[reg] = val;
+                }
+              }
+              if (!changes.empty()) {
+                if (changes.size() > 250) changes.resize(250);
+                id(tech_zmiany).publish_state(changes);
+              }
+            }
+          }
+
+  # Wysyłanie kolejnych części zrzutu rejestrów
+  - interval: 500ms
+    then:
+      - lambda: |-
+          auto &q = id(tech_zrzut_q);
+          if (!q.empty()) {
+            id(tech_zrzut).publish_state(q.front());
+            q.erase(q.begin());
+          }
+
+  # Liczniki diagnostyczne raz na minutę
+  - interval: 60s
+    then:
+      - lambda: |-
+          id(tech_ramki_ok).publish_state(id(tech_frames_ok));
+          id(tech_bledy).publish_state(id(tech_crc_errors));
+          id(panel_ramki).publish_state(id(panel_frames_ok));
+          id(panel_bajty).publish_state(id(panel_bytes));
+
+# Podsłuch panelu (GPIO18): ramki 02 26 FF 01 ... 02 18 CRC
+# Linia panelu między ramkami stoi wysoko (dla sprzętowego UART to "break"),
+# dlatego czasy impulsów mierzy sprzętowy układ RMT (remote_receiver),
+# a bity i bajty składamy tutaj: 9600 bit/s, kodowanie odwrócone (stan niski = 1).
+# Każda ramka panelu kończy się przerwą > 3 ms, więc jedna paczka = jedna ramka.
+# Zwykłe zapytania (puste, 0409=0, 01FE/0208/0209=0) są pomijane,
+# inne ramki (rozkazy zapisu, np. 025A=55) trafiają do "Tech rozkazy panelu".
+# ---------------------------------------------------------------------
+# NADAJNIK v4.3 – zapis parametrów z Home Assistant
+#  - "Tech nadajnik aktywny" WYŁĄCZONY => tylko podgląd ramki, nic nie idzie
+#  - WŁĄCZONY => ESP czeka na okno zapisu i wysyła ramkę jak panel:
+#      slot 0: po DUŻEJ ramce sterownika (184 B, ~190 ms):
+#              02 26 FF 01 | 01FE 0 | [pos0] | 0208 0 | [pos1] | 0209 0 | [pos2] | 02 18 CRC
+#      slot 1: po następnej ramce sterownika (44 B): 02 26 FF 01 | 0409 0 | REG VAL | 02 18 CRC
+#    potem czeka do 5 s, aż rejestr kontrolny przyjmie nową wartość (do 5 prób).
+#  - Pola "Kominek ustaw ..." pokazują aktualną wartość ze sterownika.
+# ---------------------------------------------------------------------
+output:
+  - platform: gpio
+    id: tx_zezwolenie
+    pin: GPIO19
+
+switch:
+  - platform: template
+    id: tx_aktywny
+    name: "Tech nadajnik aktywny"
+    icon: mdi:transmission-tower-export
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    name: "Kominek ustaw używaj styku beznapięciowego"
+    restore_mode: DISABLED   # NIE wywołuj akcji przy starcie ESP
+    icon: mdi:electric-switch-closed
+    lambda: 'return id(tech_regs)[0x171E] == 1;'
+    turn_on_action:
+      - script.execute: {id: tx_zadaj, reg: 0x0396, val: 1, ver: 0x171E, pos: 0, slot: 0}
+    turn_off_action:
+      - script.execute: {id: tx_zadaj, reg: 0x0396, val: 0, ver: 0x171E, pos: 0, slot: 0}
+  - platform: template
+    name: "Kominek ustaw zbiornik bufora"
+    restore_mode: DISABLED   # NIE wywołuj akcji przy starcie ESP
+    icon: mdi:storage-tank
+    lambda: 'return id(tech_regs)[0x1719] == 1;'
+    turn_on_action:
+      - script.execute: {id: tx_zadaj, reg: 0x0391, val: 1, ver: 0x1719, pos: 0, slot: 0}
+    turn_off_action:
+      - script.execute: {id: tx_zadaj, reg: 0x0391, val: 0, ver: 0x1719, pos: 0, slot: 0}
+  # Eksperyment: ESP odpowiada na zapytanie sterownika do modułu (FFF4)
+  - platform: template
+    id: emul_modul
+    name: "Tech emulacja modułu (eksperyment)"
+    icon: mdi:flask-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  # Przepustnica wł/wył (w menu panelu tylko podczas palenia): rozkaz 03AA za 0209, potwierdzenie 1732
+  - platform: template
+    name: "Kominek ustaw przepustnica"
+    restore_mode: DISABLED
+    icon: mdi:valve
+    lambda: 'return id(tech_regs)[0x1732] == 1;'
+    turn_on_action:
+      - script.execute: {id: tx_zadaj, reg: 0x03AA, val: 1, ver: 0x1732, pos: 2, slot: 0}
+    turn_off_action:
+      - script.execute: {id: tx_zadaj, reg: 0x03AA, val: 0, ver: 0x1732, pos: 2, slot: 0}
+
+select:
+  - platform: template
+    name: "Kominek ustaw tryb pracy pomp"
+    icon: mdi:pump
+    options:
+      - "Tylko pompa CO"
+      - "Priorytet boilera"
+      - "Pompy równoległe"
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x15CD];
+      if (v == last) return {};
+      last = v;
+      if (v == 0) return std::string("Tylko pompa CO");
+      if (v == 1) return std::string("Priorytet boilera");
+      if (v == 2) return std::string("Pompy równoległe");
+      return {};
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x0245
+          val: !lambda 'return x == "Priorytet boilera" ? 1 : (x == "Pompy równoległe" ? 2 : 0);'
+          ver: 0x15CD
+          pos: 0
+          slot: 0
+
+number:
+  - platform: template
+    name: "Kominek ustaw zadana CO"
+    icon: mdi:thermometer-chevron-up
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 85
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x157E];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x01F6
+          val: !lambda 'return (int) x;'
+          ver: 0x157E
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw temp. załączania pompy CO"
+    icon: mdi:pump
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 55
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x15E2];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x025A
+          val: !lambda 'return (int) x;'
+          ver: 0x15E2
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw histereza CO"
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "°C"
+    min_value: 2
+    max_value: 5
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x15CA];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x0242
+          val: !lambda 'return (int) x;'
+          ver: 0x15CA
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw temp. wyłączania styku"
+    icon: mdi:electric-switch
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 75
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1716];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x038E
+          val: !lambda 'return (int) x;'
+          ver: 0x1716
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw zadana pompy CWU"
+    icon: mdi:water-thermometer
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 70
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1616];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x028E
+          val: !lambda 'return (int) x;'
+          ver: 0x1616
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw temp. załączenia pompy CWU"
+    icon: mdi:water-pump
+    unit_of_measurement: "°C"
+    min_value: 30
+    max_value: 75
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1730];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x03A8
+          val: !lambda 'return (int) x;'
+          ver: 0x1730
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw histereza CWU"
+    icon: mdi:arrow-expand-vertical
+    unit_of_measurement: "°C"
+    min_value: 2
+    max_value: 5
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x15D7];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x024F
+          val: !lambda 'return (int) x;'
+          ver: 0x15D7
+          pos: 0
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw próg rozpalania"
+    icon: mdi:fire-alert
+    unit_of_measurement: "°C"
+    min_value: 20
+    max_value: 80
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x172F];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x03A7
+          val: !lambda 'return (int) x;'
+          ver: 0x172F
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw czas rozpalania"
+    icon: mdi:timer-outline
+    unit_of_measurement: "min"
+    min_value: 1
+    max_value: 255
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x15C9];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x0241
+          val: !lambda 'return (int) x;'
+          ver: 0x15C9
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw czas alarmu rozpalania"
+    icon: mdi:timer-alert-outline
+    unit_of_measurement: "min"
+    min_value: 1
+    max_value: 255
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1663];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x02DB
+          val: !lambda 'return (int) x;'
+          ver: 0x1663
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw czas wygaszania"
+    icon: mdi:timer-sand
+    unit_of_measurement: "min"
+    min_value: 10
+    max_value: 255
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1666];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x02DE
+          val: !lambda 'return (int) x;'
+          ver: 0x1666
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw max temp. spalin"
+    icon: mdi:thermometer-alert
+    unit_of_measurement: "°C"
+    min_value: 150
+    max_value: 300
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1630];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x02A8
+          val: !lambda 'return (int) x;'
+          ver: 0x1630
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw przerwa korekty kalibracji"
+    icon: mdi:wrench-clock
+    unit_of_measurement: "h"
+    min_value: 1
+    max_value: 4
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x171C];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v / 3600;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x0394
+          val: !lambda 'return (int) x * 3600;'
+          ver: 0x171C
+          pos: 1
+          slot: 0
+  - platform: template
+    name: "Kominek ustaw przedmuch czas trwania"
+    icon: mdi:weather-windy
+    unit_of_measurement: "min"
+    min_value: 1
+    max_value: 240
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1795];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x040D
+          val: !lambda 'return (int) x;'
+          ver: 0x1795
+          pos: 0
+          slot: 1
+  - platform: template
+    name: "Kominek ustaw przedmuch czas otwarcia"
+    icon: mdi:valve-open
+    unit_of_measurement: "min"
+    min_value: 1
+    max_value: 60
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1793];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x040B
+          val: !lambda 'return (int) x;'
+          ver: 0x1793
+          pos: 0
+          slot: 1
+  - platform: template
+    name: "Kominek ustaw przedmuch czas przerwy"
+    icon: mdi:valve-closed
+    unit_of_measurement: "min"
+    min_value: 1
+    max_value: 60
+    step: 1
+    mode: box
+    update_interval: 5s
+    lambda: |-
+      static int last = -2;
+      int v = id(tech_regs)[0x1794];
+      if (v == last) return {};
+      last = v;
+      return v < 0 ? NAN : (float) v;
+    set_action:
+      - script.execute:
+          id: tx_zadaj
+          reg: 0x040C
+          val: !lambda 'return (int) x;'
+          ver: 0x1794
+          pos: 0
+          slot: 1
+
+script:
+  - id: tx_zadaj
+    parameters:
+      reg: int
+      val: int
+      ver: int
+      pos: int
+      slot: int
+    then:
+      # nowa zmiana przerywa poprzednią (inaczej stary skrypt mylił nową wartość ze swoją)
+      - script.stop: tx_wyslij
+      - lambda: |-
+          id(tx_armed) = false;
+          id(tx_reg) = reg; id(tx_wartosc) = val; id(tx_ver) = ver;
+          id(tx_pos) = pos; id(tx_slot) = slot;
+          id(tx_proby) = 0;
+          id(tx_pending) = id(tx_aktywny).state;
+          id(tx_wynik) = id(tx_aktywny).state ? "WYSYŁAM" : "PODGLĄD (nadajnik wyłączony)";
+          if (millis() < 60000) {           // bezpiecznik: nic nie wysyłaj w 1. minucie po starcie ESP
+            id(tx_pending) = false;
+            id(tx_wynik) = "ZIGNOROWANO (start ESP)";
+          }
+      - delay: 100ms      # wyjdź z obsługi połączenia API, nadawaj z pętli ESP
+      - script.execute: tx_wyslij
+
+  - id: tx_wyslij
+    mode: restart
+    then:
+      - lambda: |-
+          id(tx_podglad_n)++;
+          char t[96];
+          snprintf(t, sizeof(t), "#%d %s %04X=%d", id(tx_podglad_n), id(tx_wynik).c_str(), id(tx_reg), id(tx_wartosc));
+          ESP_LOGI("tech_tx", "%s (rejestr kontrolny %04X, slot %d)", t, id(tx_ver) & 0xFFFF, id(tx_slot));
+          id(tx_podglad).publish_state(t);
+      - while:
+          condition:
+            lambda: 'return id(tx_pending) && id(tx_proby) < 5;'
+          then:
+            - lambda: |-
+                id(tx_proby)++;
+                id(tx_echo) = false;
+                if (millis() - id(panel_last_ms) > 3000 || millis() - id(tech_last_frame_ms) > 5000) {
+                  ESP_LOGW("tech_tx", "próba %d: brak komunikacji panel/sterownik – nie wysyłam", id(tx_proby));
+                  return;
+                }
+                // ---- ramka jak z panelu ----
+                std::vector<uint8_t> f = {0x02, 0x26, 0xFF, 0x01};
+                auto add = [&f](int r, int v) {
+                  f.push_back((r >> 8) & 0xFF); f.push_back(r & 0xFF);
+                  f.push_back((v >> 8) & 0xFF); f.push_back(v & 0xFF);
+                };
+                int r = id(tx_reg), v = id(tx_wartosc), pos = id(tx_pos);
+                if (id(tx_slot) == 0) {
+                  add(0x01FE, 0); if (pos == 0) add(r, v);
+                  add(0x0208, 0); if (pos == 1) add(r, v);
+                  add(0x0209, 0); if (pos == 2) add(r, v);
+                } else if (id(tx_slot) == 2) {
+                  // rozkazy z 0209 != 0 (Rozpalanie): 01FE 0, 0208 0, 0209 <pos>, [rej wart]
+                  add(0x01FE, 0); add(0x0208, 0);
+                  if (r == 0x0209) add(0x0209, v);
+                  else { add(0x0209, pos); add(r, v); }
+                } else {
+                  add(0x0409, 0); add(r, v);
+                }
+                uint16_t c = 0xFFFF;
+                for (uint8_t b : f) { c ^= b; for (int i = 0; i < 8; i++) c = (c & 1) ? (c >> 1) ^ 0x8408 : (c >> 1); }
+                f.push_back(0x02); f.push_back(0x18); f.push_back(c >> 8); f.push_back(c & 0xFF);
+                // ---- uzbrajamy nadawanie – wyśle parser ramek w trakcie ramki sterownika 01FE
+                id(tx_frame) = f;
+                id(tx_want) = 0x01FE;   // oba sloty: w trakcie ramki 01FE
+                id(tx_fired) = false;
+                id(tx_armed) = true;
+            - wait_until:
+                condition:
+                  lambda: 'return !id(tx_armed);'
+                timeout: 3s
+            - lambda: |-
+                if (id(tx_armed)) {
+                  id(tx_armed) = false;
+                  ESP_LOGW("tech_tx", "próba %d: brak okna zapisu (nie było świeżej ramki %04X przez 3 s)", id(tx_proby), id(tx_want));
+                }
+            # echo naszej ramki na linii panelu = ramka przeszła czysto
+            - wait_until:
+                condition:
+                  lambda: 'return id(tx_echo);'
+                timeout: 600ms
+            - if:
+                condition:
+                  lambda: 'return !id(tx_echo);'
+                then:
+                  - lambda: 'ESP_LOGW("tech_tx", "próba %d: brak echa ramki (zakłócona) – ponawiam", id(tx_proby));'
+                  - delay: 300ms
+            - if:
+                condition:
+                  lambda: 'return id(tx_echo) && id(tx_ver) < 0;'
+                then:
+                  # polecenie bez rejestru kontrolnego (przycisk) – jedna wysyłka
+                  - delay: 3s
+                  - lambda: |-
+                      if (id(tx_pending)) {
+                        id(tx_pending) = false;
+                        char t[64]; snprintf(t, sizeof(t), "WYSŁANO %04X=%d", id(tx_reg), id(tx_wartosc));
+                        id(tx_podglad).publish_state(t);
+                      }
+            - if:
+                condition:
+                  lambda: 'return id(tx_echo) && id(tx_ver) >= 0;'
+                then:
+                  - wait_until:
+                      condition:
+                        lambda: 'return id(tech_regs)[id(tx_ver)] == id(tx_wartosc);'
+                      timeout: 5s
+                  - lambda: |-
+                      if (id(tech_regs)[id(tx_ver)] == id(tx_wartosc)) {
+                        id(tx_pending) = false;
+                        char t[80];
+                        snprintf(t, sizeof(t), "OK po %d próbie: %04X=%d", id(tx_proby), id(tx_ver), id(tx_wartosc));
+                        ESP_LOGI("tech_tx", "%s", t);
+                        id(tx_podglad).publish_state(t);
+                      }
+      - lambda: |-
+          if (id(tx_pending)) {
+            id(tx_pending) = false;
+            char t[96];
+            snprintf(t, sizeof(t), "BŁĄD: 5 prób, %04X=%d (chciano %d)", id(tx_ver) & 0xFFFF,
+                     id(tx_ver) >= 0 ? id(tech_regs)[id(tx_ver)] : -1, id(tx_wartosc));
+            ESP_LOGW("tech_tx", "%s", t);
+            id(tx_podglad).publish_state(t);
+          }
+
+remote_receiver:
+  id: panel_rx
+  pin:
+    number: GPIO18
+    mode:
+      input: true
+      pullup: false
+      pulldown: false
+  dump: []
+  filter: 10us
+  idle: 3ms
+  tolerance: 25%
+  on_raw:
+    then:
+      - lambda: |-
+          if (x.empty()) return;
+          // pierwszy odcinek paczki to zawsze stan niski (po spoczynku wysokim)
+          const bool low_is_pos = x[0] > 0;
+          int st = 0, k = 0; uint32_t v = 0;
+          std::vector<uint8_t> bytes;
+          auto feed = [&](int bit) {       // bit logiczny, spoczynek w ramce = 1
+            switch (st) {
+              case 0: if (bit) st = 1; break;
+              case 1: if (!bit) { st = 2; k = 0; v = 0; } break;
+              case 2: v |= (uint32_t) bit << k; if (++k == 8) st = 3; break;
+              case 3: if (bit) { bytes.push_back((uint8_t) v); st = 1; } else st = 0; break;
+            }
+          };
+          for (int32_t d : x) {
+            bool low = (d > 0) == low_is_pos;
+            uint32_t ad = d < 0 ? (uint32_t) -d : (uint32_t) d;
+            uint32_t nb = (uint32_t) (((uint64_t) ad * 96 + 5000) / 10000);   // liczba bitów (104,17 us)
+            if (nb > 40) nb = 40;
+            for (uint32_t i = 0; i < nb; i++) feed(low ? 1 : 0);
+          }
+          feed(0);
+          id(panel_bytes) += bytes.size();
+
+          auto crc16 = [](const uint8_t *d, size_t len) -> uint16_t {
+            uint16_t crc = 0xFFFF;
+            for (size_t i = 0; i < len; i++) {
+              crc ^= d[i];
+              for (int q = 0; q < 8; q++)
+                crc = (crc & 1) ? (crc >> 1) ^ 0x8408 : (crc >> 1);
+            }
+            return crc;
+          };
+          auto hexs = [](const uint8_t *d, size_t n, size_t mx) -> std::string {
+            std::string o; char b3[4];
+            for (size_t i = 0; i < n && i < mx; i++) { snprintf(b3, sizeof(b3), "%02X ", d[i]); o += b3; }
+            if (n > mx) o += "…";
+            return o;
+          };
+          // szukamy 02 26, potem końca 02 18 + CRC
+          bool found = false;
+          for (size_t i = 0; i + 8 <= bytes.size() && !found; i++) {
+            if (bytes[i] != 0x02 || bytes[i+1] != 0x26) continue;
+            for (size_t n = 8; i + n <= bytes.size(); n += 4) {
+              const uint8_t *f = &bytes[i];
+              if (f[n-4] != 0x02 || f[n-3] != 0x18) continue;
+              if (crc16(f, n - 4) != (uint16_t) ((f[n-2] << 8) | f[n-1])) continue;
+              id(panel_frames_ok)++;
+              id(panel_last_ms) = millis();
+              found = true;
+              if (f[2] != 0xFF || f[3] != 0x01)
+                ESP_LOGW("nieznane", "PANEL-LINIA ramka od adresu %02X%02X (%u B): %s", f[2], f[3], (unsigned) n,
+                         hexs(f, n, 200).c_str());
+              if (i > 0 || i + n < bytes.size())
+                ESP_LOGW("nieznane", "PANEL-LINIA dodatkowe bajty w paczce (%u B): %s", (unsigned) bytes.size(),
+                         hexs(bytes.data(), bytes.size(), 120).c_str());
+              bool routine = true;
+              char tmp[24];
+              snprintf(tmp, sizeof(tmp), "%02X%02X: ", f[2], f[3]);
+              std::string txt = tmp;
+              for (size_t j = 4; j + 4 <= n - 4; j += 4) {
+                uint16_t reg = (f[j] << 8) | f[j+1];
+                uint16_t val = (f[j+2] << 8) | f[j+3];
+                bool known = (reg == 0x0409 || reg == 0x01FE || reg == 0x0208 || reg == 0x0209) && val == 0;
+                if (!known) routine = false;
+                snprintf(tmp, sizeof(tmp), "%04X=%u ", reg, val);
+                txt += tmp;
+              }
+              if (!routine) {
+                ESP_LOGI("panel", "ROZKAZ PANELU %s", txt.c_str());
+                id(tx_echo) = true;
+                if (txt.size() > 250) txt.resize(250);
+                id(panel_rozkaz).publish_state(txt);
+              }
+              return;
+            }
+            break;
+          }
+          if (!found && bytes.size() >= 3)
+            ESP_LOGW("nieznane", "PANEL-LINIA paczka bez poprawnej ramki (%u B): %s", (unsigned) bytes.size(),
+                     hexs(bytes.data(), bytes.size(), 120).c_str());
+
+# Czas z Home Assistanta - do znacznika czasu w zrzucie rejestrów
+time:
+  - platform: homeassistant
+    id: ha_czas
+
+# Zrzut wszystkich rejestrów: do logu ESP i do encji "Tech zrzut rejestrów" (w częściach)
+button:
+  - platform: template
+    name: "Kominek kasuj alarm"
+    icon: mdi:alarm-off
+    on_press:
+      - script.execute: {id: tx_zadaj, reg: 0x0390, val: 0, ver: -1, pos: 2, slot: 0}
+  # Rozpalanie jak z panelu: 0209=1 + 03AA=1, potem 0209=3. Tylko gdy kominek jest wygaszony (157C=33).
+  - platform: template
+    name: "Kominek rozpal"
+    icon: mdi:fire
+    on_press:
+      - if:
+          condition:
+            lambda: 'return id(tech_regs)[0x157C] == 33;'
+          then:
+            - script.execute: {id: tx_zadaj, reg: 0x03AA, val: 1, ver: -1, pos: 1, slot: 2}
+            - script.wait: tx_zadaj
+            - script.wait: tx_wyslij
+            - if:
+                condition:
+                  lambda: 'return id(tech_regs)[0x157C] == 31;'
+                then:
+                  - script.execute: {id: tx_zadaj, reg: 0x0209, val: 3, ver: -1, pos: 0, slot: 2}
+                  - script.wait: tx_zadaj
+                  - script.wait: tx_wyslij
+                  - lambda: |-
+                      ESP_LOGI("tech_tx", "ROZPALANIE uruchomione (tryb 157C=31)");
+                      id(tx_podglad).publish_state("ROZPALANIE uruchomione");
+                else:
+                  - lambda: |-
+                      ESP_LOGW("tech_tx", "ROZPAL: sterownik nie przeszedł w Rozpalanie (157C=%d)", id(tech_regs)[0x157C]);
+                      id(tx_podglad).publish_state("ROZPAL: brak zmiany trybu – sprawdź panel");
+          else:
+            - lambda: |-
+                ESP_LOGW("tech_tx", "ROZPAL odrzucone: kominek nie jest wygaszony (157C=%d)", id(tech_regs)[0x157C]);
+                id(tx_podglad).publish_state("ROZPAL odrzucone: kominek nie jest wygaszony");
+  - platform: template
+    name: "Kominek kalibracja przepustnicy"
+    icon: mdi:tune-vertical-variant
+    on_press:
+      - script.execute: {id: tx_zadaj, reg: 0x0392, val: 3, ver: -1, pos: 0, slot: 0}
+
+  - platform: template
+    name: "Tech zrzut rejestrów"
+    icon: mdi:database-export
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          auto &regs = id(tech_regs);
+          auto &tab = id(tech_tab);
+          auto now = id(ha_czas).now();
+          char czas[24];
+          if (now.is_valid()) snprintf(czas, sizeof(czas), "%02d:%02d:%02d", now.hour, now.minute, now.second);
+          else snprintf(czas, sizeof(czas), "t+%us", (unsigned) (millis() / 1000));
+
+          // lista wpisów RRRR=wartość, tablice jako RRRR=[a,b,c,d]
+          std::vector<std::string> items;
+          for (uint32_t r = 0; r < regs.size(); r++) {
+            if (regs[r] < 0) continue;
+            char tmp[40];
+            int t = -1;
+            if (r >= 0x0372 && r <= 0x0375) t = r - 0x0372;
+            else if (r >= 0x16FA && r <= 0x16FD) t = 4 + (r - 0x16FA);
+            if (t >= 0)
+              snprintf(tmp, sizeof(tmp), "%04X=[%d,%d,%d,%d]", (unsigned) r,
+                       (int) tab[t*4], (int) tab[t*4+1], (int) tab[t*4+2], (int) tab[t*4+3]);
+            else
+              snprintf(tmp, sizeof(tmp), "%04X=%d", (unsigned) r, (int) regs[r]);
+            items.push_back(tmp);
+          }
+
+          // log: po 8 rejestrów w linii
+          ESP_LOGI("zrzut", "=== ZRZUT REJESTRÓW %s, %u rejestrów ===", czas, (unsigned) items.size());
+          std::string line;
+          for (size_t i = 0; i < items.size(); i++) {
+            line += items[i] + " ";
+            if ((i + 1) % 8 == 0 || i + 1 == items.size()) { ESP_LOGI("zrzut", "%s", line.c_str()); line.clear(); }
+          }
+          ESP_LOGI("zrzut", "=== KONIEC ZRZUTU ===");
+
+          // encja HA: części do 240 znaków, z numerem części
+          std::vector<std::string> parts;
+          std::string cur;
+          for (auto &it : items) {
+            if (cur.size() + it.size() + 1 > 225) { parts.push_back(cur); cur.clear(); }
+            cur += it + " ";
+          }
+          if (!cur.empty()) parts.push_back(cur);
+          // do kolejki - wysyła interwał 500 ms (kilka publikacji naraz HA dostałby jako jedną)
+          for (size_t i = 0; i < parts.size(); i++) {
+            char hdr[40];
+            snprintf(hdr, sizeof(hdr), "%s %u/%u: ", czas, (unsigned) (i + 1), (unsigned) parts.size());
+            id(tech_zrzut_q).push_back(std::string(hdr) + parts[i]);
+          }
+
+sensor:
+  - platform: template
+    id: panel_ramki
+    name: "Tech ramki panelu"
+    icon: mdi:counter
+    entity_category: diagnostic
+    update_interval: never
+    state_class: total_increasing
+
+  - platform: template
+    id: panel_bajty
+    name: "Tech bajty panelu"
+    icon: mdi:counter
+    entity_category: diagnostic
+    update_interval: never
+    state_class: total_increasing
+
+  - platform: wifi_signal
+    name: "Sygnał WiFi"
+    update_interval: 60s
+
+  - platform: template
+    id: t_co
+    name: "Kominek temperatura C.O."
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: t_bufor
+    name: "Kominek temperatura bufora"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: t_cwu
+    name: "Kominek temperatura C.W.U."
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: t_spaliny
+    name: "Kominek temperatura spalin"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+
+  - platform: template
+    id: t_co_zadana
+    name: "Kominek temperatura zadana C.O."
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: t_cwu_zadana
+    name: "Kominek zadana C.W.U. (do weryfikacji)"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: przep_poz
+    name: "Kominek przepustnica"
+    unit_of_measurement: "%"
+    icon: mdi:valve
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: przep_zad
+    name: "Kominek przepustnica zadana"
+    unit_of_measurement: "%"
+    icon: mdi:valve-closed
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: przep_zad_r
+    name: "Kominek przepustnica zadana ręcznie"
+    unit_of_measurement: "%"
+    icon: mdi:hand-back-right
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: alarm_kod
+    name: "Kominek kod alarmu"
+    icon: mdi:alarm-light
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: tech_ramki_ok
+    name: "Tech ramki odebrane"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: tech_bledy
+    name: "Tech błędy ramek"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: tx_podglad
+    name: "Tech nadajnik podgląd"
+    icon: mdi:send-clock
+  - platform: template
+    id: panel_rozkaz
+    name: "Tech rozkazy panelu"
+    icon: mdi:console-network
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: tryb_txt
+    name: "Kominek tryb pracy"
+    icon: mdi:fireplace
+    update_interval: never
+
+  - platform: template
+    id: alarm_txt
+    name: "Kominek alarm"
+    icon: mdi:alarm-light
+    update_interval: never
+
+  - platform: template
+    id: przep_ruch
+    name: "Kominek przepustnica ruch"
+    icon: mdi:swap-vertical
+    update_interval: never
+
+  - platform: template
+    id: tech_zmiany
+    name: "Tech zmiany rejestrów"
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: tech_zrzut
+    name: "Tech zrzut rejestrów"
+    icon: mdi:database-export
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    name: "Tech panel komunikacja"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      return id(panel_last_ms) != 0 && (millis() - id(panel_last_ms)) < 10000;
+
+  - platform: template
+    id: pompa_co
+    name: "Kominek pompa C.O."
+    device_class: running
+    icon: mdi:pump
+
+  - platform: template
+    id: pompa_dod
+    name: "Kominek pompa dodatkowa"
+    device_class: running
+    icon: mdi:pump
+
+  - platform: template
+    id: styk_bn
+    name: "Kominek styk beznapięciowy"
+    device_class: running
+    icon: mdi:electric-switch
+
+  - platform: template
+    name: "Tech komunikacja"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      return id(tech_last_frame_ms) != 0 &&
+             (millis() - id(tech_last_frame_ms)) < 10000;
